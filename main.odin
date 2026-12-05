@@ -1,12 +1,17 @@
 package main
 
+import "core:slice"
 import "vendor:directx/dxgi"
 import "vendor:directx/d3d11"
+import "vendor:directx/d3d_compiler"
 import "core:time"
 import "core:fmt"
 import win "core:sys/windows"
 
-WINDOW_NAME :: "this is the window"
+WINDOW_NAME :: "02. Drawing a triangle"
+
+
+did_resize: bool
 
 wnd_proc :: proc "stdcall" (hWnd: win.HWND, uMsg: win.UINT, wParam: win.WPARAM, lParam: win.LPARAM) -> (result: win.LRESULT) {
         result = 0
@@ -19,6 +24,9 @@ wnd_proc :: proc "stdcall" (hWnd: win.HWND, uMsg: win.UINT, wParam: win.WPARAM, 
 
         case win.WM_DESTROY:
                 win.PostQuitMessage(0)
+
+        case win.WM_SIZE:
+        	did_resize = true
 
         case:
                 result = win.DefWindowProcW(hWnd, uMsg, wParam, lParam)
@@ -186,6 +194,163 @@ main :: proc() {
     }
     defer framebuffer_view->Release()
 
+    shader_src := #load("shaders.hlsl")
+
+    // create vertex shader
+    vertex_shader_blob: ^d3d11.IBlob // used for InputLayout creation
+    vertex_shader: ^d3d11.IVertexShader
+    {
+    	// this step can be performed offline. Save the blob buffer to a file using GebufferPointer().
+     	compile_errors: ^d3d11.IBlob
+
+    	 res := d3d_compiler.Compile(
+                             pSrcData    = raw_data(shader_src),
+                             SrcDataSize = uint(len(shader_src)),
+                             pSourceName = "shaders.hlsl", // Not required, used for debug messages
+                             pDefines    = nil,
+                             pInclude    = nil,
+                             pEntrypoint = "vertex_main",
+                             pTarget     = "vs_5_0",
+                             Flags1      = 0,
+                             Flags2      = 0,
+                             ppCode      = &vertex_shader_blob,
+                             ppErrorMsgs = &compile_errors,
+                     )
+
+        if win.FAILED(res) {
+        	if compile_errors != nil {
+         		error_str := compile_errors->GetBufferPointer()
+           	    fmt.eprintln(error_str)
+                compile_errors->Release()
+         }
+         assert_messagebox(res, "Vertex shader compilation failed")
+        }
+
+        res = device->CreateVertexShader(
+        	vertex_shader_blob->GetBufferPointer(),
+          	vertex_shader_blob->GetBufferSize(),
+           	nil,
+            &vertex_shader
+        )
+        assert_messagebox(res, "Vertex shader creation failed")
+    }
+
+    defer vertex_shader_blob->Release()
+    defer vertex_shader->Release()
+
+
+    // Create Pixel shader
+    pixel_shader: ^d3d11.IPixelShader
+    {
+                    pixel_shader_blob: ^d3d11.IBlob
+                    compile_errors: ^d3d11.IBlob
+
+                    res := d3d_compiler.Compile(
+                            pSrcData    = raw_data(shader_src),
+                            SrcDataSize = uint(len(shader_src)),
+                            pSourceName = "shaders.hlsl", // Not required, used for debug messages
+                            pDefines    = nil,
+                            pInclude    = nil,
+                            pEntrypoint = "pixel_main",
+                            pTarget     = "ps_5_0",
+                            Flags1      = 0,
+                            Flags2      = 0,
+                            ppCode      = &pixel_shader_blob,
+                            ppErrorMsgs = &compile_errors,
+                    )
+                    defer pixel_shader_blob->Release()
+
+                    if win.FAILED(res) {
+                            if compile_errors != nil {
+                                    error_str := compile_errors->GetBufferPointer()
+                                    fmt.eprintln(error_str)
+                                    compile_errors->Release()
+                            }
+                            assert_messagebox(res, "Pixel shader compilation failed")
+                    }
+
+       res = device->CreatePixelShader(
+       	pixel_shader_blob->GetBufferPointer(),
+         	pixel_shader_blob->GetBufferSize(),
+          	nil,
+           &pixel_shader
+       )
+       assert_messagebox(res, "Pixel shader creation failed")
+    }
+    defer pixel_shader->Release()
+
+    input_layout: ^d3d11.IInputLayout
+    {
+    	input_element_descs := []d3d11.INPUT_ELEMENT_DESC {
+     		{
+       			SemanticName = "position",
+          		SemanticIndex = 0,
+            	Format = .R32G32_FLOAT,
+             	InputSlot  = 0,
+              	AlignedByteOffset = 0,
+               	InputSlotClass = .VERTEX_DATA,
+                InstanceDataStepRate = 0,
+       		},
+         	{
+       			SemanticName = "color",
+          		SemanticIndex = 0,
+            	Format = .R32G32B32A32_FLOAT,
+             	InputSlot  = 0,
+              	AlignedByteOffset = d3d11.APPEND_ALIGNED_ELEMENT,
+               	InputSlotClass = .VERTEX_DATA,
+                InstanceDataStepRate = 0,
+          	},
+
+     	}
+
+      	res := device->CreateInputLayout(
+       			raw_data(input_element_descs),
+          		u32(len(input_element_descs)),
+            	vertex_shader_blob->GetBufferPointer(),
+             	vertex_shader_blob->GetBufferSize(),
+              	&input_layout
+       	)
+        assert_messagebox(res, "Input layout creation failed")
+    }
+    defer input_layout->Release()
+
+    // Create vertex Buffer
+    vertex_buffer: ^d3d11.IBuffer
+    vertex_count: u32
+    vertex_stride: u32
+    vertex_offset: u32
+    {
+    	vertex_data := []f32 {
+     //      x,      y,     r, g, b, a,
+     		 0,     0.5, 	0, 1, 0, 1,
+       	     0.5,  -0.5, 	1, 0, 0, 1,
+     		-0.5,  -0.5, 	0, 0, 1, 1,
+     	}
+
+      	vertex_stride = size_of(f32) * 6
+       	vertex_count = u32(len(vertex_data) / 6)
+        vertex_offset = 0
+
+        vertex_buffer_desc := d3d11.BUFFER_DESC {
+        	ByteWidth = u32(slice.size(vertex_data)),
+         	Usage = .IMMUTABLE,
+          	BindFlags = {.VERTEX_BUFFER},
+        }
+
+        vertex_subresource_data := d3d11.SUBRESOURCE_DATA {
+        	pSysMem = raw_data(vertex_data)
+        }
+
+        res := device->CreateBuffer(
+        	&vertex_buffer_desc,
+         	&vertex_subresource_data,
+          	&vertex_buffer
+        )
+        assert_messagebox(res, "Create VertexBuffer failed")
+    }
+    defer vertex_buffer->Release()
+
+
     is_running := true
     for is_running {
     	msg: win.MSG
@@ -197,8 +362,52 @@ main :: proc() {
         	win.DispatchMessageW(&msg)
       	}
 
+       	if did_resize {
+        	device_context->OMSetRenderTargets(0, nil, nil)
+         	framebuffer_view->Release()
+
+          	res := swapchain->ResizeBuffers(0, 0, 0, .UNKNOWN, {})
+           	assert_messagebox(res, "Swapchain buffer resize failed")
+
+            framebuffer: ^d3d11.ITexture2D
+            res = swapchain->GetBuffer(0, d3d11.ITexture2D_UUID, (^rawptr)(&framebuffer))
+            assert_messagebox(res, "Get framebuffer failed")
+            defer framebuffer->Release()
+
+            res = device->CreateRenderTargetView(framebuffer, nil, &framebuffer_view)
+            assert_messagebox(res, "Create RenderTargetView failed")
+
+            did_resize = false
+        }
+
        	bg_color := [4]f32 {1, 0.0, 0, 1}
         device_context->ClearRenderTargetView(framebuffer_view, &bg_color)
+
+        window_rect: win.RECT
+        win.GetClientRect(hWnd, &window_rect)
+        viewport := d3d11.VIEWPORT {
+        	TopLeftX = 0,
+         	TopLeftY = 0,
+          	Width = f32(window_rect.right - window_rect.left),
+          	Height = f32(window_rect.bottom - window_rect.top),
+           	MinDepth = 0,
+            MaxDepth = 1,
+
+        }
+
+        device_context->RSSetViewports(1, &viewport)
+        device_context->OMSetRenderTargets(1, &framebuffer_view, nil)
+
+        device_context->IASetPrimitiveTopology(.TRIANGLELIST)
+        device_context->IASetInputLayout(input_layout)
+
+        device_context->VSSetShader(vertex_shader, nil, 0)
+        device_context->PSSetShader(pixel_shader, nil, 0)
+
+        device_context->IASetVertexBuffers(0, 1, &vertex_buffer, &vertex_stride, &vertex_offset)
+
+        device_context->Draw(vertex_count, 0)
+
         swapchain->Present(1, {}) // waits for vsync.
 
     }
