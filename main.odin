@@ -1,7 +1,6 @@
 package main
 
-import image "core:image"
-import png "core:image/png"
+import "core:math"
 import "core:slice"
 import "vendor:directx/dxgi"
 import "vendor:directx/d3d11"
@@ -9,7 +8,7 @@ import "vendor:directx/d3d_compiler"
 import "core:fmt"
 import win "core:sys/windows"
 
-WINDOW_NAME :: "03. Drawing a Textured Quad"
+WINDOW_NAME :: "04. Using a Contant Buffer"
 
 
 did_resize: bool
@@ -222,7 +221,7 @@ main :: proc() {
         if win.FAILED(res) {
         	if compile_errors != nil {
          		error_str := compile_errors->GetBufferPointer()
-           	    fmt.eprintln(error_str)
+           	    fmt.eprintln(cstring(error_str))
                 compile_errors->Release()
          }
          assert_messagebox(res, "Vertex shader compilation failed")
@@ -265,7 +264,7 @@ main :: proc() {
                     if win.FAILED(res) {
                             if compile_errors != nil {
                                     error_str := compile_errors->GetBufferPointer()
-                                    fmt.eprintln(error_str)
+                                    fmt.eprintln(cstring(error_str))
                                     compile_errors->Release()
                             }
                             assert_messagebox(res, "Pixel shader compilation failed")
@@ -293,16 +292,6 @@ main :: proc() {
                	InputSlotClass = .VERTEX_DATA,
                 InstanceDataStepRate = 0,
        		},
-         	{
-       			SemanticName = "tex_coord",
-          		SemanticIndex = 0,
-            	Format = .R32G32_FLOAT,
-             	InputSlot  = 0,
-              	AlignedByteOffset = d3d11.APPEND_ALIGNED_ELEMENT,
-               	InputSlotClass = .VERTEX_DATA,
-                InstanceDataStepRate = 0,
-          	},
-
      	}
 
       	res := device->CreateInputLayout(
@@ -323,17 +312,14 @@ main :: proc() {
     vertex_offset: u32
     {
     	vertex_data := []f32 { 		// clockwise winding
-     //      x,      y,     u, v,
-     		-0.5,  0.5,     0, 0,   // top left
-          	 0.5, -0.5,     1, 1,   // bottom right
-            -0.5, -0.5,     0, 1,   // bottom left
-            -0.5,  0.5,     0, 0,   // top left
-          	 0.5,  0.5,     1, 0,   // top right
-          	 0.5, -0.5,     1, 1,   // bottom right
+     //      x,      y,
+             0,    0.5,
+          	 0.5, -0.5,
+            -0.5, -0.5,
      	}
 
-      	vertex_stride = size_of(f32) * 4
-       	vertex_count = u32(len(vertex_data) / 4)
+      	vertex_stride = size_of(f32) * 2
+       	vertex_count = u32(len(vertex_data) / 2)
         vertex_offset = 0
 
         vertex_buffer_desc := d3d11.BUFFER_DESC {
@@ -355,65 +341,35 @@ main :: proc() {
     }
     defer vertex_buffer->Release()
 
-    // Create sampler state
-    sampler: ^d3d11.ISamplerState
-    {
-    	sampler_desc := d3d11.SAMPLER_DESC {
-     			Filter = .MIN_MAG_MIP_POINT,
-        		AddressU = .BORDER,
-          		AddressV = .BORDER,
-            	AddressW = .BORDER,
-             	ComparisonFunc = .NEVER,
-              	BorderColor = {1,1,1,0},
-     	}
-
-      res := device->CreateSamplerState(&sampler_desc, &sampler)
-      assert_messagebox(res, "Create SamplerState failed")
-
+    Constants :: struct #align(16) {
+    	position: [2]f32, // 8 bytes
+     	// padding: [8]byte // from the allgin directive. Constant buffers mus tbe 16 byte align
+      	color: [4]f32 // 16 bytes
     }
-    defer sampler->Release()
 
-
-    // load texture
-    texture: ^d3d11.ITexture2D
-    texture_view: ^d3d11.IShaderResourceView
+    constant_buffer: ^d3d11.IBuffer
     {
-    	img, err := png.load_from_bytes(#load("texture.png"))
-     	assert_messagebox(err == nil, "failed to load image")
-      	defer png.destroy(img)
+    	#assert(size_of(Constants) % 16 == 0, "Constant buffer size must be a multiple of 16")
 
-       	image.alpha_add_if_missing(img) // dx11 does not support 24 byte (rgb8) images
-        assert_messagebox(img.depth == 8 && img.channels == 4, "Image is not rgba8")
-        img_data := img.pixels[:]
+     	buffer_desc := d3d11.BUFFER_DESC {
+      		ByteWidth = size_of(Constants),
+        	Usage = .DYNAMIC,
+         	BindFlags = {.CONSTANT_BUFFER},
+          	CPUAccessFlags = {.WRITE},
+      }
 
-        texture_desc := d3d11.TEXTURE2D_DESC {
-        	Width = u32(img.width),
-         	Height = u32(img.height),
-          	MipLevels = 1,
-           	ArraySize = 1,
-            Format = .R8G8B8A8_UNORM_SRGB,
-            Usage = .IMMUTABLE,
-            BindFlags = {.SHADER_RESOURCE},
-            SampleDesc = { Count = 1 },
-        }
+      	res := device->CreateBuffer(
+       			&buffer_desc,
+          		nil,
+            	&constant_buffer
+       )
 
-        img_bytes_per_row := u32(img.width) * 4
-
-        subresource_data := d3d11.SUBRESOURCE_DATA {
-        	pSysMem = raw_data(img_data),
-         	SysMemPitch = img_bytes_per_row,
-        }
-
-        res := device->CreateTexture2D(&texture_desc, &subresource_data, &texture)
-        assert_messagebox(res, "CreateTexture2D failed")
-
-        res = device->CreateShaderResourceView(texture, nil, &texture_view)
-        assert_messagebox(res, "Create texture view failed")
+       assert_messagebox(res, "Create Constant Buffer failed")
     }
-    defer texture->Release()
-    defer texture_view->Release()
+    defer constant_buffer->Release()
 
     is_running := true
+    triangle_spin: f32
     for is_running {
     	msg: win.MSG
      	for win.PeekMessageW(&msg, nil, 0, 0, win.PM_REMOVE) {
@@ -442,7 +398,22 @@ main :: proc() {
             did_resize = false
         }
 
-       	bg_color := [4]f32 {1, 0.0, 0, 1}
+        // Update game data
+        triangle_spin += 0.02
+
+        // upload constants
+        mapped_constant_buffer: d3d11.MAPPED_SUBRESOURCE
+        map_res := device_context->Map(constant_buffer, 0, .WRITE_DISCARD, {}, &mapped_constant_buffer)
+
+        constants := (^Constants)(mapped_constant_buffer.pData)
+        constants^ = Constants {
+        	position = [2]f32{math.cos(triangle_spin), math.sin(triangle_spin)} * 0.3,
+         	color = {0.7, 0.65, 0.1, 1},
+        }
+
+        device_context->Unmap(constant_buffer, 0)
+
+       	bg_color := [4]f32 {0.3, 0.4, 0.6, 1}
         device_context->ClearRenderTargetView(framebuffer_view, &bg_color)
 
         window_rect: win.RECT
@@ -466,9 +437,8 @@ main :: proc() {
         device_context->VSSetShader(vertex_shader, nil, 0)
         device_context->PSSetShader(pixel_shader, nil, 0)
 
-        device_context->PSSetShaderResources(0, 1, &texture_view)
-        device_context->PSSetSamplers(0, 1, &sampler)
 
+        device_context->VSSetConstantBuffers(0, 1, &constant_buffer)
         device_context->IASetVertexBuffers(0, 1, &vertex_buffer, &vertex_stride, &vertex_offset)
 
         device_context->Draw(vertex_count, 0)
