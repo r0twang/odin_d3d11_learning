@@ -1,6 +1,6 @@
 
 cbuffer constants : register(b0) {
-    float2 offset;
+    float4x4 mvp;
 }
 
 struct VS_Input {
@@ -16,7 +16,7 @@ struct V2P {
 
 V2P vertex_main(VS_Input input) {
         V2P output;
-        output.position = float4(input.position + offset, 0.0f, 1.0f);
+        output.position = mul(mvp, float4(input.position, 0.0f, 1.0f));
         output.tex_coord = input.tex_coord;
         return output;
 }

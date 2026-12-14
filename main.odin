@@ -2,33 +2,89 @@ package main
 
 import "core:image"
 import png "core:image/png"
-import "core:math"
+import "core:math/linalg"
 import "core:slice"
+import "core:time"
 import "vendor:directx/dxgi"
 import "vendor:directx/d3d11"
 import "vendor:directx/d3d_compiler"
 import "core:fmt"
 import win "core:sys/windows"
 
-WINDOW_NAME :: "04. Using a Contant Buffer"
+WINDOW_NAME :: "04. Using a Constant Buffer"
 
 
 did_resize: bool
+
+Input :: struct {
+	up, down, left, right: bool,
+	cam_up, cam_down, cam_left, cam_right: bool,
+	zoom_in, zoom_out: bool,
+}
+
+Camera :: struct {
+	position:    [2]f32, // Camera center in world units
+	view_height: f32,    // How many world units fit vertically on screen
+}
+
+// Builds an orthographic projection matrix for Direct3D 11.
+// Maps x in [left, right] -> [-1, 1], y in [bottom, top] -> [-1, 1], z in [near, far] -> [0, 1].
+make_ortho_projection :: proc(left, right, bottom, top, near, far: f32) -> (m: linalg.Matrix4f32) {
+	m[0, 0] = 2.0 / (right - left)
+	m[1, 1] = 2.0 / (top - bottom)
+	m[2, 2] = 1.0 / (far - near)
+	m[0, 3] = -(right + left) / (right - left)
+	m[1, 3] = -(top + bottom) / (top - bottom)
+	m[2, 3] = -near / (far - near)
+	m[3, 3] = 1.0
+	return
+}
+
+input: Input
 
 wnd_proc :: proc "stdcall" (hWnd: win.HWND, uMsg: win.UINT, wParam: win.WPARAM, lParam: win.LPARAM) -> (result: win.LRESULT) {
         result = 0
 
         switch uMsg {
-        case win.WM_KEYDOWN:
-                if wParam == win.VK_ESCAPE {
-                        win.DestroyWindow(hWnd)
-                }
+        case win.WM_KEYDOWN, win.WM_SYSKEYDOWN:
+        	switch wParam {
+        	case win.VK_ESCAPE: win.DestroyWindow(hWnd)
+        	case win.VK_W:      input.up = true
+        	case win.VK_S:      input.down = true
+        	case win.VK_A:      input.left = true
+        	case win.VK_D:      input.right = true
+        	case win.VK_UP:     input.cam_up = true
+        	case win.VK_DOWN:   input.cam_down = true
+        	case win.VK_LEFT:   input.cam_left = true
+        	case win.VK_RIGHT:  input.cam_right = true
+        	case win.VK_Q:      input.zoom_out = true
+        	case win.VK_E:      input.zoom_in = true
+        	}
+
+        case win.WM_KEYUP, win.WM_SYSKEYUP:
+        	switch wParam {
+        	case win.VK_W:      input.up = false
+        	case win.VK_S:      input.down = false
+        	case win.VK_A:      input.left = false
+        	case win.VK_D:      input.right = false
+        	case win.VK_UP:     input.cam_up = false
+        	case win.VK_DOWN:   input.cam_down = false
+        	case win.VK_LEFT:   input.cam_left = false
+        	case win.VK_RIGHT:  input.cam_right = false
+        	case win.VK_Q:      input.zoom_out = false
+        	case win.VK_E:      input.zoom_in = false
+        	}
+
+        case win.WM_KILLFOCUS:
+        	input = {}
 
         case win.WM_DESTROY:
                 win.PostQuitMessage(0)
 
         case win.WM_SIZE:
-        	did_resize = true
+        	if wParam != win.SIZE_MINIMIZED {
+        		did_resize = true
+        	}
 
         case:
                 result = win.DefWindowProcW(hWnd, uMsg, wParam, lParam)
@@ -136,17 +192,18 @@ main :: proc() {
      	{
       			dxgi_device: ^dxgi.IDevice1
                 res := device->QueryInterface(dxgi.IDevice1_UUID, (^rawptr)(&dxgi_device))
-                defer dxgi_device->Release()
                 assert_messagebox(res, "DXGI device interface query failed")
+                defer dxgi_device->Release()
 
                 dxgi_adapter: ^dxgi.IAdapter
                 res  = dxgi_device->GetAdapter(&dxgi_adapter)
-                defer dxgi_adapter->Release()
                 assert_messagebox(res, "DXGI adapter interface query failed")
+                defer dxgi_adapter->Release()
 
                 adapter_desc: dxgi.ADAPTER_DESC
                 dxgi_adapter->GetDesc(&adapter_desc)
-                fmt.printfln("Graphics device: %s", adapter_desc.Description)
+                gpu_name, _ := win.utf16_to_utf8(adapter_desc.Description[:], context.temp_allocator)
+                fmt.printfln("Graphics device: %s", gpu_name)
 
                 res = dxgi_adapter->GetParent(dxgi.IFactory2_UUID, (^rawptr)(&factory))
                 assert_messagebox(res, "Get DXGI Factory failed")
@@ -157,7 +214,7 @@ main :: proc() {
        swapchain_desc := dxgi.SWAP_CHAIN_DESC1 {
        		Width = 0, // use window width/height
          	Height = 0,
-          	Format = .B8G8R8A8_UNORM_SRGB,
+          	Format = .B8G8R8A8_UNORM,
             SampleDesc = {
             	Count = 1,
              	Quality = 0,
@@ -165,7 +222,7 @@ main :: proc() {
             BufferUsage = {.RENDER_TARGET_OUTPUT},
             BufferCount = 2,
             Scaling = .STRETCH,
-            SwapEffect = .DISCARD,
+            SwapEffect = .FLIP_DISCARD,
             AlphaMode = .UNSPECIFIED,
             Flags = {},
        }
@@ -185,6 +242,10 @@ main :: proc() {
     defer swapchain->Release()
 
     // Create Framebuffer Render Target
+    rtv_desc := d3d11.RENDER_TARGET_VIEW_DESC {
+        Format        = .B8G8R8A8_UNORM_SRGB,
+        ViewDimension = .TEXTURE2D,
+    }
     framebuffer_view: ^d3d11.IRenderTargetView
     {
     	framebuffer: ^d3d11.ITexture2D
@@ -192,7 +253,7 @@ main :: proc() {
       	assert_messagebox(res, "Get Framebuffer failed")
        	defer framebuffer->Release()
 
-        res = device->CreateRenderTargetView(framebuffer, nil, &framebuffer_view)
+        res = device->CreateRenderTargetView(framebuffer, &rtv_desc, &framebuffer_view)
         assert_messagebox(res, "CreateRenderTargetView failed")
     }
     defer framebuffer_view->Release()
@@ -220,14 +281,12 @@ main :: proc() {
                              ppErrorMsgs = &compile_errors,
                      )
 
-        if win.FAILED(res) {
-        	if compile_errors != nil {
-         		error_str := compile_errors->GetBufferPointer()
-           	    fmt.eprintln(cstring(error_str))
-                compile_errors->Release()
-         }
-         assert_messagebox(res, "Vertex shader compilation failed")
+        if compile_errors != nil {
+            error_str := compile_errors->GetBufferPointer()
+            fmt.eprintln(cstring(error_str))
+            compile_errors->Release()
         }
+        assert_messagebox(res, "Vertex shader compilation failed")
 
         res = device->CreateVertexShader(
         	vertex_shader_blob->GetBufferPointer(),
@@ -261,16 +320,13 @@ main :: proc() {
                             ppCode      = &pixel_shader_blob,
                             ppErrorMsgs = &compile_errors,
                     )
-                    defer pixel_shader_blob->Release()
-
-                    if win.FAILED(res) {
-                            if compile_errors != nil {
-                                    error_str := compile_errors->GetBufferPointer()
-                                    fmt.eprintln(cstring(error_str))
-                                    compile_errors->Release()
-                            }
-                            assert_messagebox(res, "Pixel shader compilation failed")
+                    if compile_errors != nil {
+                            error_str := compile_errors->GetBufferPointer()
+                            fmt.eprintln(cstring(error_str))
+                            compile_errors->Release()
                     }
+                    assert_messagebox(res, "Pixel shader compilation failed")
+                    defer pixel_shader_blob->Release()
 
        res = device->CreatePixelShader(
        	pixel_shader_blob->GetBufferPointer(),
@@ -373,6 +429,29 @@ main :: proc() {
     }
     defer sampler->Release()
 
+    // Create Blend State for alpha transparency
+    blend_state: ^d3d11.IBlendState
+    {
+        blend_desc := d3d11.BLEND_DESC {
+            RenderTarget = {
+                0 = {
+                    BlendEnable           = true,
+                    SrcBlend              = .SRC_ALPHA,
+                    DestBlend             = .INV_SRC_ALPHA,
+                    BlendOp               = .ADD,
+                    SrcBlendAlpha         = .ONE,
+                    DestBlendAlpha        = .INV_SRC_ALPHA,
+                    BlendOpAlpha          = .ADD,
+                    RenderTargetWriteMask = u8(transmute(u32)d3d11.COLOR_WRITE_ENABLE_ALL),
+                },
+            },
+        }
+
+        res := device->CreateBlendState(&blend_desc, &blend_state)
+        assert_messagebox(res, "CreateBlendState failed")
+    }
+    defer blend_state->Release()
+
     // load texture
        texture: ^d3d11.ITexture2D
        texture_view: ^d3d11.IShaderResourceView
@@ -413,8 +492,7 @@ main :: proc() {
        defer texture_view->Release()
 
     Constants :: struct #align(16) {
-    	position: [2]f32, // 8 bytes
-     	// padding: [8]byte // from the allgin directive. Constant buffers mus tbe 16 byte align
+    	mvp: linalg.Matrix4f32, // 64 bytes (4x4 f32 matrix)
     }
 
     constant_buffer: ^d3d11.IBuffer
@@ -438,9 +516,22 @@ main :: proc() {
     }
     defer constant_buffer->Release()
 
+    did_resize = false // ignore initial WM_SIZE fired during CreateWindowExW
+
     is_running := true
-    triangle_spin: f32
+    quad_pos: [2]f32
+    camera := Camera {
+    	position    = {0, 0},
+    	view_height = 4.0, // 4 world units visible from bottom to top of the window
+    }
+    last_frame_time := time.tick_now()
+    fps_timer := time.tick_now()
+    frame_count := 0
     for is_running {
+    	now := time.tick_now()
+    	dt := f32(time.duration_seconds(time.tick_diff(last_frame_time, now)))
+    	last_frame_time = now
+
     	msg: win.MSG
      	for win.PeekMessageW(&msg, nil, 0, 0, win.PM_REMOVE) {
       		if msg.message == win.WM_QUIT {
@@ -448,6 +539,15 @@ main :: proc() {
         	}
         	win.TranslateMessage(&msg)
         	win.DispatchMessageW(&msg)
+      	}
+
+      	window_rect: win.RECT
+      	win.GetClientRect(hWnd, &window_rect)
+      	viewport_width := f32(window_rect.right - window_rect.left)
+      	viewport_height := f32(window_rect.bottom - window_rect.top)
+      	if viewport_width <= 0 || viewport_height <= 0 {
+      		free_all(context.temp_allocator)
+      		continue
       	}
 
        	if did_resize {
@@ -462,22 +562,53 @@ main :: proc() {
             assert_messagebox(res, "Get framebuffer failed")
             defer framebuffer->Release()
 
-            res = device->CreateRenderTargetView(framebuffer, nil, &framebuffer_view)
+            res = device->CreateRenderTargetView(framebuffer, &rtv_desc, &framebuffer_view)
             assert_messagebox(res, "Create RenderTargetView failed")
 
             did_resize = false
         }
 
-        // Update game data
-        triangle_spin += 0.02
+        // Update quad position in world space (WASD)
+        move_speed: f32 = 2.0 // world units per second
+        move: [2]f32
+        if input.up    do move.y += 1
+        if input.down  do move.y -= 1
+        if input.right do move.x += 1
+        if input.left  do move.x -= 1
+        if move != {} {
+        	quad_pos += linalg.normalize(move) * move_speed * dt
+        }
+
+        // Update camera position (Arrow keys) and zoom (Q/E)
+        cam_move: [2]f32
+        if input.cam_up    do cam_move.y += 1
+        if input.cam_down  do cam_move.y -= 1
+        if input.cam_right do cam_move.x += 1
+        if input.cam_left  do cam_move.x -= 1
+        if cam_move != {} {
+        	camera.position += linalg.normalize(cam_move) * move_speed * dt
+        }
+        if input.zoom_in  do camera.view_height = max(0.5, camera.view_height - 2.0 * dt)
+        if input.zoom_out do camera.view_height = min(20.0, camera.view_height + 2.0 * dt)
+
+        // Build Model, View, and Projection matrices
+        aspect := viewport_width / viewport_height
+        half_h := camera.view_height * 0.5
+        half_w := half_h * aspect
+
+        model := linalg.matrix4_translate_f32({quad_pos.x, quad_pos.y, 0})
+        view := linalg.matrix4_translate_f32({-camera.position.x, -camera.position.y, 0})
+        projection := make_ortho_projection(-half_w, half_w, -half_h, half_h, -1.0, 1.0)
+        mvp := projection * view * model
 
         // upload constants
         mapped_constant_buffer: d3d11.MAPPED_SUBRESOURCE
         map_res := device_context->Map(constant_buffer, 0, .WRITE_DISCARD, {}, &mapped_constant_buffer)
+        assert_messagebox(map_res, "Map constant buffer failed")
 
         constants := (^Constants)(mapped_constant_buffer.pData)
         constants^ = Constants {
-        	position = [2]f32{math.cos(triangle_spin), math.sin(triangle_spin)} * 0.3,
+        	mvp = mvp,
         }
 
         device_context->Unmap(constant_buffer, 0)
@@ -485,20 +616,18 @@ main :: proc() {
        	bg_color := [4]f32 {0.3, 0.4, 0.6, 1}
         device_context->ClearRenderTargetView(framebuffer_view, &bg_color)
 
-        window_rect: win.RECT
-        win.GetClientRect(hWnd, &window_rect)
         viewport := d3d11.VIEWPORT {
         	TopLeftX = 0,
          	TopLeftY = 0,
-          	Width = f32(window_rect.right - window_rect.left),
-          	Height = f32(window_rect.bottom - window_rect.top),
+          	Width = viewport_width,
+          	Height = viewport_height,
            	MinDepth = 0,
             MaxDepth = 1,
-
         }
 
         device_context->RSSetViewports(1, &viewport)
         device_context->OMSetRenderTargets(1, &framebuffer_view, nil)
+        device_context->OMSetBlendState(blend_state, nil, 0xFFFFFFFF)
 
         device_context->IASetPrimitiveTopology(.TRIANGLELIST)
         device_context->IASetInputLayout(input_layout)
@@ -516,5 +645,16 @@ main :: proc() {
 
         swapchain->Present(1, {}) // waits for vsync.
 
+        frame_count += 1
+        elapsed := time.duration_seconds(time.tick_since(fps_timer))
+        if elapsed >= 0.5 {
+            fps := f64(frame_count) / elapsed
+            title := fmt.tprintf("%s - %.0f FPS (%.2f ms)", WINDOW_NAME, fps, 1000.0 / fps)
+            win.SetWindowTextW(hWnd, win.utf8_to_wstring(title))
+            frame_count = 0
+            fps_timer = time.tick_now()
+        }
+
+        free_all(context.temp_allocator)
     }
 }
